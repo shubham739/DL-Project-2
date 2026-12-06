@@ -1,0 +1,13 @@
+# Intermediate run outputs (large / regenerable). The final adapter and submission are committed.
+rs/
+sft/
+grpo/
+starter_run/
+smoke/
+run/
+results/val_checkpoint-*
+*.zip
+__pycache__/
+.ipynb_checkpoints/
+.DS_Store
+.run_mode
