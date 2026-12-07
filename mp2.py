@@ -5,12 +5,14 @@ Pipeline (each stage is a subcommand and runs in its own process):
            correct, well-formatted completions (its own reasoning traces), plus a pass rate per question.
   sft      SFT warm start on those self-generated correct traces (training questions/answers only).
   grpo     GRPO with TRL on the questions the base model finds hard, starting from the SFT adapter.
-  predict  one greedy completion per question, <=128 new tokens, fixed prompt, official parser.
+  predict  one greedy completion per question, <=128 new tokens, fixed prompt, official parser, fp32.
+  split    stratified holdout of train.csv (50 per template) for model selection; never trained on.
 
 The official parser and reward (reward.py from the starter kit) are used unchanged.
 No arithmetic is computed by Python at inference time: answers come only from the model's text.
 """
-import argparse, csv, json, math, os, random, time
+import argparse, csv, json, math, os, random, re, time
+from collections import defaultdict
 from pathlib import Path
 from reward import parse_answer, arithmetic_reward, INVALID, messages as starter_messages
 
@@ -26,17 +28,51 @@ MLP = ['gate_proj', 'up_proj', 'down_proj']
 # step-per-line format instead of rambling or answering with no working.
 INSTR = ('Calculate {expr}. Use standard order of operations. Show brief working, one step per line. '
          'End with a separate line FINAL: followed by the integer answer.')
-SHOTS = [('(43 - 17) * 6', '43 - 17 = 26\n26 * 6 = 20 * 6 + 6 * 6 = 120 + 36 = 156\nFINAL: 156'),
-         ('23 * 14 - 37', '23 * 14 = 23 * 10 + 23 * 4 = 230 + 92 = 322\n322 - 37 = 285\nFINAL: 285')]
+# Candidate prompts, compared on the frozen model before any training; one is then fixed for training and inference.
+# All use the same two handout questions and differ only in how finely the working is split. The one genuinely
+# hard template is a 2-digit x 2-digit product ('a * b - c'), so v2/v3 put one partial product per line.
+PROMPTS = {
+    'v1': [('(43 - 17) * 6', '43 - 17 = 26\n26 * 6 = 20 * 6 + 6 * 6 = 120 + 36 = 156\nFINAL: 156'),
+           ('23 * 14 - 37', '23 * 14 = 23 * 10 + 23 * 4 = 230 + 92 = 322\n322 - 37 = 285\nFINAL: 285')],
+    'v2': [('(43 - 17) * 6', '43 - 17 = 26\n26 * 6 = 156\nFINAL: 156'),
+           ('23 * 14 - 37', '23 * 14 = 23 * 10 + 23 * 4\n23 * 10 = 230\n23 * 4 = 92\n230 + 92 = 322\n322 - 37 = 285\nFINAL: 285')],
+    'v3': [('(43 - 17) * 6', '43 - 17 = 26\n26 * 6 = 20 * 6 + 6 * 6 = 120 + 36 = 156\nFINAL: 156'),
+           ('23 * 14 - 37', '23 * 14 = 23 * 10 + 23 * 4\n23 * 10 = 230\n23 * 4 = 20 * 4 + 3 * 4 = 80 + 12 = 92\n'
+                            '230 + 92 = 322\n322 - 37 = 285\nFINAL: 285')],
+}
+PROMPT_CHOICES = [*PROMPTS, 'starter']
 
 def messages(expr, prompt='v1'):
     """prompt='starter' reproduces the starter kit's template exactly (for the baseline numbers)."""
     if prompt == 'starter':
         return starter_messages(expr)
     m = []
-    for q, ans in SHOTS:
+    for q, ans in PROMPTS[prompt]:
         m += [{'role': 'user', 'content': INSTR.format(expr=q)}, {'role': 'assistant', 'content': ans}]
     return m + [{'role': 'user', 'content': INSTR.format(expr=expr)}]
+
+def template(expr):
+    """Question shape, e.g. 'n * n - n'. Used to stratify the holdout split and report accuracy per template."""
+    return re.sub(r'\d+', 'n', expr)
+
+def shows_working(text, expr):
+    """Format check for SFT traces: at least one '=' step line per operator before the FINAL line.
+    Rejects lucky bare guesses ('FINAL: 2030') so SFT does not teach the model to skip its working.
+    Counts lines only; it does not evaluate any arithmetic."""
+    n_ops = len(re.findall(r' [-+*] ', expr))
+    return sum('=' in line for line in text.splitlines()[:-1]) >= n_ops
+
+def resolve_prompt(a):
+    """--prompt if given; otherwise the prompt saved with the adapter (inference.json); otherwise v1."""
+    if a.prompt:
+        return a.prompt
+    adapter = getattr(a, 'adapter', None) or getattr(a, 'init_adapter', None)
+    cfg = Path(adapter) / 'inference.json' if adapter else None
+    return json.loads(cfg.read_text())['prompt'] if cfg and cfg.exists() else 'v1'
+
+def save_inference_config(adapter_dir, prompt):
+    (Path(adapter_dir) / 'inference.json').write_text(json.dumps(
+        {'prompt': prompt, 'max_new_tokens': 128, 'decoding': 'greedy, one completion', 'precision': 'fp32'}, indent=2))
 
 def chat(tok, expr, prompt):
     return tok.apply_chat_template(messages(expr, prompt), tokenize=False, add_generation_prompt=True)
@@ -54,12 +90,14 @@ def device():
         return 'cpu'
     raise RuntimeError('Select a GPU runtime.')
 
-def load_base():
+def load_base(fp32=False):
+    """fp32=True for submission inference: greedy decoding in 16-bit can flip near-ties depending on batch size
+    and GPU, which would make the predictions harder for course staff to reproduce. The 0.5B model fits easily."""
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
     dev = device()
-    bf16 = dev == 'cuda' and torch.cuda.get_device_capability()[0] >= 8
-    dtype = torch.bfloat16 if bf16 else (torch.float16 if dev == 'cuda' else torch.float32)
+    bf16 = dev == 'cuda' and torch.cuda.get_device_capability()[0] >= 8 and not fp32
+    dtype = torch.bfloat16 if bf16 else (torch.float16 if dev == 'cuda' and not fp32 else torch.float32)
     tok = AutoTokenizer.from_pretrained(MODEL, padding_side='left')
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
@@ -106,13 +144,17 @@ def sample(a):
     from transformers import set_seed
     set_seed(a.seed)
     model, tok, _ = load_base()
-    model.eval()
     eos = eos_ids(model, tok)
+    if a.adapter:   # re-measure pass rates with the SFT model, so GRPO trains where *it* is still uncertain
+        from peft import PeftModel
+        model = PeftModel.from_pretrained(model, str(a.adapter))
+    model.eval()
+    prompt = resolve_prompt(a)
     rows = read_csv(a.data)[: a.limit or None]
     kept, rates, t0 = [], [], time.monotonic()
     for i in range(0, len(rows), a.batch):
         batch = rows[i:i + a.batch]
-        inputs = tok([chat(tok, r['expression'], a.prompt) for r in batch], padding=True,
+        inputs = tok([chat(tok, r['expression'], prompt) for r in batch], padding=True,
                      add_special_tokens=False, return_tensors='pt').to(model.device)
         with torch.inference_mode():
             ids = model.generate(**inputs, num_return_sequences=a.k, **gen_kwargs(tok, a.max_new_tokens, True, a.temperature))
@@ -129,12 +171,13 @@ def sample(a):
             rates.append({'id': r['id'], 'expression': r['expression'], 'difficulty': r['difficulty'],
                           'answer': r['answer'], 'pass_rate': len(good) / a.k})
             seen = set()
-            for _, text in sorted(good):  # shortest correct traces first, de-duplicated
-                if text not in seen and len(seen) < a.keep:
+            for _, text in sorted(good):  # shortest correct traces that show their working, de-duplicated
+                if shows_working(text, r['expression']) and text not in seen and len(seen) < a.keep:
                     seen.add(text)
                     kept.append({'id': r['id'], 'expression': r['expression'], 'difficulty': r['difficulty'], 'completion': text})
         print(f'{min(i + a.batch, len(rows))}/{len(rows)} questions, {len(kept)} traces kept, {time.monotonic() - t0:.0f}s', flush=True)
     a.output.mkdir(parents=True, exist_ok=True)
+    print(f'prompt {prompt} | adapter {a.adapter or "none (base model)"}')
     (a.output / 'sft.jsonl').write_text(''.join(json.dumps(k) + '\n' for k in kept))
     with (a.output / 'pass_rates.csv').open('w', newline='') as f:
         w = csv.DictWriter(f, fieldnames=list(rates[0])); w.writeheader(); w.writerows(rates)
@@ -153,13 +196,14 @@ def sft(a):
     model = get_peft_model(model, lora_config(a))
     n = prepare_trainable(model)
     end = tok.convert_tokens_to_ids('<|im_end|>')
+    prompt = resolve_prompt(a)
     examples = []
     for line in a.data.read_text().splitlines():
         d = json.loads(line)
-        p = tok(chat(tok, d['expression'], a.prompt), add_special_tokens=False)['input_ids']
+        p = tok(chat(tok, d['expression'], prompt), add_special_tokens=False)['input_ids']
         c = tok(d['completion'], add_special_tokens=False)['input_ids'] + [end]
         examples.append((p, c))
-    print(f'{len(examples)} SFT examples')
+    print(f'{len(examples)} SFT examples, prompt {prompt}')
     params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=0.0)
     total = math.ceil(len(examples) / a.bsz) * a.epochs
@@ -205,6 +249,7 @@ def sft(a):
                 print(f'step {step}/{total} loss {loss_val:.4f}{mem}', flush=True)
     a.output.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(str(a.output / 'adapter')); tok.save_pretrained(str(a.output / 'adapter'))
+    save_inference_config(a.output / 'adapter', prompt)
     (a.output / 'history.json').write_text(json.dumps(history, indent=2))
     stats = {'stage': 'sft', 'trainable_parameters': n, 'examples': len(examples), 'steps': step,
              'seconds': time.monotonic() - t0, 'seed': a.seed, 'lr': a.lr, 'epochs': a.epochs,
@@ -250,7 +295,9 @@ def grpo(a):
         model = get_peft_model(model, lora_config(a))
     n = prepare_trainable(model)
     rows = select_grpo_rows(a)
-    ds = Dataset.from_list([{'prompt': messages(r['expression'], a.prompt), 'answer': int(r['answer'])} for r in rows])
+    prompt = resolve_prompt(a)
+    print(f'prompt {prompt}', flush=True)
+    ds = Dataset.from_list([{'prompt': messages(r['expression'], prompt), 'answer': int(r['answer'])} for r in rows])
     on_cuda = model.device.type == 'cuda'
     per_step = a.prompts_per_step * a.G          # completions per optimizer step (default 8 x 16 = 128)
     micro = a.micro_bsz or auto_micro_bsz()
@@ -269,7 +316,8 @@ def grpo(a):
         beta=a.beta,                    # 0 => no reference model (DAPO / Dr.GRPO); LoRA rank already limits drift
         loss_type=a.loss_type,          # token-level aggregation, avoids the length bias of 'grpo'
         epsilon=0.2, epsilon_high=a.eps_high,  # DAPO "clip-higher" keeps exploration alive
-        scale_rewards=True, mask_truncated_completions=False,  # truncation = wrong at inference, so penalise it
+        scale_rewards=not a.no_scale_rewards,  # off = Dr. GRPO: no per-group std normalisation
+        mask_truncated_completions=False,  # truncation = wrong at inference, so penalise it
         num_iterations=1,
         bf16=bf16, fp16=on_cuda and not bf16,
         gradient_checkpointing=a.grad_ckpt,   # off on A100: otherwise generation runs without KV cache (slow)
@@ -283,10 +331,12 @@ def grpo(a):
         print('Resuming from the latest checkpoint in', a.output)
     trainer.train(resume_from_checkpoint=True if resume else None)
     trainer.save_model(str(a.output / 'adapter')); tok.save_pretrained(str(a.output / 'adapter'))
+    save_inference_config(a.output / 'adapter', prompt)
     (a.output / 'history.json').write_text(json.dumps(trainer.state.log_history, indent=2))
     stats = {'stage': 'grpo', 'trainable_parameters': n, 'seconds': time.monotonic() - t0, 'steps': a.steps,
              'prompts': len(rows), 'G': a.G, 'prompts_per_step': a.prompts_per_step, 'micro_bsz': micro, 'grad_accum': accum,
-             'lr': a.lr, 'beta': a.beta, 'temperature': a.temperature, 'seed': a.seed,
+             'lr': a.lr, 'beta': a.beta, 'temperature': a.temperature, 'seed': a.seed, 'prompt': prompt,
+             'scale_rewards': not a.no_scale_rewards,
              'init_adapter': str(a.init_adapter) if a.init_adapter else None,
              'peak_allocated_gib': torch.cuda.max_memory_allocated() / 2**30 if on_cuda else None,
              'gpu': torch.cuda.get_device_name() if on_cuda else 'cpu'}
@@ -296,18 +346,22 @@ def grpo(a):
 def predict(a):
     import torch
     from peft import PeftModel
-    model, tok, _ = load_base()
+    model, tok, _ = load_base(fp32=a.precision == 'fp32')
+    eos = eos_ids(model, tok)
     if a.adapter:
         model = PeftModel.from_pretrained(model, str(a.adapter))
     model.eval(); model.config.use_cache = True
+    prompt = resolve_prompt(a)
+    print(f'prompt {prompt} | precision {a.precision} | adapter {a.adapter or "none"}', flush=True)
     rows = read_csv(a.data)[: a.limit or None]
-    preds, traces, t0 = [], [], time.monotonic()
+    preds, traces, truncated, t0 = [], [], 0, time.monotonic()
     for i in range(0, len(rows), a.batch):
         batch = rows[i:i + a.batch]
-        inputs = tok([chat(tok, r['expression'], a.prompt) for r in batch], padding=True,
+        inputs = tok([chat(tok, r['expression'], prompt) for r in batch], padding=True,
                      add_special_tokens=False, return_tensors='pt').to(model.device)
         with torch.inference_mode():
             ids = model.generate(**inputs, **gen_kwargs(tok, a.max_new_tokens, False))  # one greedy completion
+        truncated += sum(not any(t in eos for t in seq) for seq in ids[:, inputs['input_ids'].shape[1]:].tolist())
         texts = tok.batch_decode(ids[:, inputs['input_ids'].shape[1]:], skip_special_tokens=True)
         for r, t in zip(batch, texts):
             p = parse_answer(t)
@@ -319,7 +373,8 @@ def predict(a):
         w = csv.DictWriter(f, fieldnames=['id', 'answer']); w.writeheader(); w.writerows(preds)
     a.output.with_suffix('.jsonl').write_text(''.join(json.dumps(t) + '\n' for t in traces))
     print(f'{len(preds)} predictions in {time.monotonic() - t0:.0f}s -> {a.output}')
-    print(f'invalid format: {sum(p["answer"] == INVALID for p in preds)}/{len(preds)}')
+    print(f'invalid format: {sum(p["answer"] == INVALID for p in preds)}/{len(preds)} | '
+          f'hit the {a.max_new_tokens}-token limit: {truncated}/{len(preds)}')
     if rows and 'answer' in rows[0]:
         metrics = {}
         for level in ('all', 'easy', 'medium', 'hard'):
@@ -328,12 +383,35 @@ def predict(a):
                 metrics[level] = sum(int(r['answer']) == p['answer'] for r, p in pairs) / len(pairs)
                 print(f'{level}: {metrics[level]:.2%} (n={len(pairs)})')
         a.output.with_suffix('.metrics.json').write_text(json.dumps(metrics, indent=2))
+        by = defaultdict(list)   # per question template: shows where the remaining errors are
+        for r, p in zip(rows, preds):
+            by[template(r['expression'])].append(int(r['answer']) == p['answer'])
+        per = {k: {'correct': sum(v), 'n': len(v)} for k, v in sorted(by.items())}
+        print('per template: ' + ' | '.join(f"{k}: {v['correct']}/{v['n']}" for k, v in per.items()))
+        a.output.with_suffix('.templates.json').write_text(json.dumps(per, indent=2))
+
+# ---------------------------------------------------------------- holdout split
+def split(a):
+    """Hold out a stratified slice of train.csv (never trained on) as a second model-selection set. At ~99%,
+    one validation question is 0.33 points, too coarse to choose prompts or checkpoints on 300 questions alone."""
+    rows = read_csv(a.data)
+    rng = random.Random(a.seed)
+    by = defaultdict(list)
+    for r in rows:
+        by[template(r['expression'])].append(r)
+    hold = {r['id'] for k in sorted(by) for r in rng.sample(by[k], a.per_template)}
+    for name, keep in (('train_fit.csv', False), ('holdout.csv', True)):
+        with open(name, 'w', newline='') as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0])); w.writeheader()
+            w.writerows(r for r in rows if (r['id'] in hold) == keep)
+    print(f'holdout.csv: {len(hold)} questions ({a.per_template} per template) | train_fit.csv: {len(rows) - len(hold)}')
 
 # ---------------------------------------------------------------- CLI
 if __name__ == '__main__':
     P = argparse.ArgumentParser(); sub = P.add_subparsers(dest='mode', required=True)
     def common(s, seed=True):
-        s.add_argument('--prompt', choices=['v1', 'starter'], default='v1')
+        s.add_argument('--prompt', choices=PROMPT_CHOICES, default=None,
+                       help='default: the prompt saved with --adapter (inference.json), else v1')
         s.add_argument('--max_new_tokens', type=int, default=128)
         if seed: s.add_argument('--seed', type=int, default=42)
     def lora(s):
@@ -345,6 +423,7 @@ if __name__ == '__main__':
     s.add_argument('--k', type=int, default=16); s.add_argument('--keep', type=int, default=2)
     s.add_argument('--temperature', type=float, default=0.8); s.add_argument('--batch', type=int, default=48)
     s.add_argument('--limit', type=int, default=0)
+    s.add_argument('--adapter', type=Path, help='sample with this adapter (e.g. the SFT model) instead of the base model')
 
     s = sub.add_parser('sft'); common(s); lora(s)
     s.add_argument('--data', type=Path, default=Path('rs/sft.jsonl')); s.add_argument('--output', type=Path, default=Path('sft'))
@@ -362,11 +441,17 @@ if __name__ == '__main__':
     s.add_argument('--beta', type=float, default=0.0); s.add_argument('--loss_type', default='bnpo')
     s.add_argument('--eps_high', type=float, default=0.28); s.add_argument('--save_steps', type=int, default=50)
     s.add_argument('--grad_ckpt', action='store_true')
+    s.add_argument('--no_scale_rewards', action='store_true', help='Dr. GRPO: do not divide advantages by the group std')
 
     s = sub.add_parser('predict'); common(s, seed=False)
     s.add_argument('--data', type=Path, default=Path('validation.csv')); s.add_argument('--adapter', type=Path)
     s.add_argument('--output', type=Path, default=Path('predictions.csv')); s.add_argument('--batch', type=int, default=64)
     s.add_argument('--limit', type=int, default=0)
+    s.add_argument('--precision', choices=['fp32', 'auto'], default='fp32', help='auto = bf16/fp16 (faster, less reproducible)')
+
+    s = sub.add_parser('split')
+    s.add_argument('--data', type=Path, default=Path('train.csv')); s.add_argument('--per_template', type=int, default=50)
+    s.add_argument('--seed', type=int, default=42)
 
     a = P.parse_args()
-    {'sample': sample, 'sft': sft, 'grpo': grpo, 'predict': predict}[a.mode](a)
+    {'sample': sample, 'sft': sft, 'grpo': grpo, 'predict': predict, 'split': split}[a.mode](a)
