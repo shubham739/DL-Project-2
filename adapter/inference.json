@@ -1,0 +1,6 @@
+{
+  "prompt": "v2",
+  "max_new_tokens": 128,
+  "decoding": "greedy, one completion",
+  "precision": "fp32"
+}

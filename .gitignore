@@ -1,20 +1,15 @@
-# Intermediate run outputs (large / regenerable). The final adapter and submission are committed.
-rs/
-sft/
-grpo/
-starter_run/
-smoke/
-run/
-results/val_checkpoint-*
-*.zip
-__pycache__/
-.ipynb_checkpoints/
-.DS_Store
-.run_mode
-rs_sft/
+# Run outputs (python run_all.py writes everything under runs/); the submitted adapter is in adapter/
 runs/
-.venv/
-logs/
-grpo_*/
+# Outputs when mp2.py stages are run by hand from the repository root
+rs/
+rs_sft/
+sft/
+grpo*/
+starter_run/
 smoke_grpo/
+predictions.csv*
+# Environments
+.venv/
 .venv-vllm/
+__pycache__/
+.DS_Store

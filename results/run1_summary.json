@@ -1,0 +1,61 @@
+{
+  "prompt": "v2",
+  "sft_used": true,
+  "variants": [
+    "main",
+    "drgrpo"
+  ],
+  "best_checkpoint": "grpo_main/adapter",
+  "trainable_parameters": 964608,
+  "validation": {
+    "base_starter_prompt": {
+      "all": 0.4633333333333333,
+      "easy": 0.95,
+      "medium": 0.41,
+      "hard": 0.03
+    },
+    "base_v2": {
+      "all": 0.9466666666666667,
+      "easy": 1.0,
+      "medium": 0.99,
+      "hard": 0.85
+    },
+    "starter_grpo_150": {
+      "all": 0.48,
+      "easy": 0.96,
+      "medium": 0.45,
+      "hard": 0.03
+    },
+    "sft_only": {
+      "all": 0.9533333333333334,
+      "easy": 1.0,
+      "medium": 1.0,
+      "hard": 0.86
+    },
+    "final": {
+      "all": 0.99,
+      "easy": 1.0,
+      "medium": 1.0,
+      "hard": 0.97
+    }
+  },
+  "checkpoints_validation": {
+    "grpo_main/checkpoint-200": 0.99,
+    "grpo_main/checkpoint-250": 0.99,
+    "grpo_main/adapter": 0.99,
+    "grpo_drgrpo/checkpoint-200": 0.99,
+    "grpo_drgrpo/checkpoint-250": 0.9866666666666667,
+    "grpo_drgrpo/adapter": 0.99
+  },
+  "frozen_prompts_validation": {
+    "v1": 0.92,
+    "v2": 0.9466666666666667,
+    "v3": 0.8933333333333333
+  },
+  "grpo_minutes": {
+    "main": 32.2,
+    "drgrpo": 32.4
+  },
+  "total_minutes": 44.0,
+  "quick": false
+}

@@ -1,4 +1,4 @@
-"""Headless pipeline for any Linux GPU machine (no Colab, no Drive), trimmed to what the submission and report need.
+"""Runs the whole pipeline in order on a Linux GPU machine, from the frozen-model baselines to submission.csv.
 
     python run_all.py                                  # full run in runs/full
     python run_all.py --variants main,drgrpo           # two GRPO strategies at once (shared GPU or one per GPU)

@@ -1,12 +1,11 @@
 """Deep Learning Project 2: LoRA + GRPO for arithmetic reasoning with Qwen2.5-0.5B-Instruct.
 
-Pipeline (each stage is a subcommand and runs in its own process):
+Stages (each a subcommand run in its own process; run_all.py runs them in order):
   sample   rejection sampling: the *base model* answers every training question K times and keeps only
            correct, well-formatted completions (its own reasoning traces), plus a pass rate per question.
   sft      SFT warm start on those self-generated correct traces (training questions/answers only).
   grpo     GRPO with TRL on the questions the base model finds hard, starting from the SFT adapter.
   predict  one greedy completion per question, <=128 new tokens, fixed prompt, official parser, fp32.
-  split    stratified holdout of train.csv (50 per template) for model selection; never trained on.
 
 The official parser and reward (reward.py from the starter kit) are used unchanged.
 No arithmetic is computed by Python at inference time: answers come only from the model's text.
@@ -52,7 +51,7 @@ def messages(expr, prompt='v1'):
     return m + [{'role': 'user', 'content': INSTR.format(expr=expr)}]
 
 def template(expr):
-    """Question shape, e.g. 'n * n - n'. Used to stratify the holdout split and report accuracy per template."""
+    """Question shape, e.g. 'n * n - n'. Used to report accuracy per template."""
     return re.sub(r'\d+', 'n', expr)
 
 def shows_working(text, expr):
@@ -88,7 +87,7 @@ def device():
         return 'cuda'
     if os.environ.get('MP2_CPU_TEST'):  # tiny local smoke tests only
         return 'cpu'
-    raise RuntimeError('Select a GPU runtime.')
+    raise RuntimeError('A CUDA GPU is required.')
 
 def load_base(fp32=False):
     """fp32=True for submission inference: greedy decoding in 16-bit can flip near-ties depending on batch size
@@ -333,7 +332,7 @@ def grpo(a):
     trainer = GRPOTrainer(model=model, args=cfg, processing_class=tok, reward_funcs=arithmetic_reward, train_dataset=ds)
     if on_cuda: torch.cuda.reset_peak_memory_stats()
     t0 = time.monotonic()
-    resume = a.resume and any(a.output.glob('checkpoint-*'))   # continue after a Colab disconnect
+    resume = a.resume and any(a.output.glob('checkpoint-*'))   # continue after an interruption
     if resume:
         print('Resuming from the latest checkpoint in', a.output)
     trainer.train(resume_from_checkpoint=True if resume else None)
@@ -397,22 +396,6 @@ def predict(a):
         print('per template: ' + ' | '.join(f"{k}: {v['correct']}/{v['n']}" for k, v in per.items()))
         a.output.with_suffix('.templates.json').write_text(json.dumps(per, indent=2))
 
-# ---------------------------------------------------------------- holdout split
-def split(a):
-    """Hold out a stratified slice of train.csv (never trained on) as a second model-selection set. At ~99%,
-    one validation question is 0.33 points, too coarse to choose prompts or checkpoints on 300 questions alone."""
-    rows = read_csv(a.data)
-    rng = random.Random(a.seed)
-    by = defaultdict(list)
-    for r in rows:
-        by[template(r['expression'])].append(r)
-    hold = {r['id'] for k in sorted(by) for r in rng.sample(by[k], a.per_template)}
-    for name, keep in (('train_fit.csv', False), ('holdout.csv', True)):
-        with open(name, 'w', newline='') as f:
-            w = csv.DictWriter(f, fieldnames=list(rows[0])); w.writeheader()
-            w.writerows(r for r in rows if (r['id'] in hold) == keep)
-    print(f'holdout.csv: {len(hold)} questions ({a.per_template} per template) | train_fit.csv: {len(rows) - len(hold)}')
-
 # ---------------------------------------------------------------- CLI
 if __name__ == '__main__':
     P = argparse.ArgumentParser(); sub = P.add_subparsers(dest='mode', required=True)
@@ -458,9 +441,5 @@ if __name__ == '__main__':
     s.add_argument('--limit', type=int, default=0)
     s.add_argument('--precision', choices=['fp32', 'auto'], default='fp32', help='auto = bf16/fp16 (faster, less reproducible)')
 
-    s = sub.add_parser('split')
-    s.add_argument('--data', type=Path, default=Path('train.csv')); s.add_argument('--per_template', type=int, default=50)
-    s.add_argument('--seed', type=int, default=42)
-
     a = P.parse_args()
-    {'sample': sample, 'sft': sft, 'grpo': grpo, 'predict': predict, 'split': split}[a.mode](a)
+    {'sample': sample, 'sft': sft, 'grpo': grpo, 'predict': predict}[a.mode](a)
