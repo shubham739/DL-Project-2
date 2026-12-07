@@ -12,7 +12,7 @@
 
 ## Method
 0. **Prompt selection.** Three fixed two-shot chat prompts (`--prompt v1|v2|v3`) are compared on the frozen model, on validation and on a holdout from train. The worked examples come from the project PDF and appear in no data split. `v1` is one operation per line; `v2` writes one partial product per line and does 2-digit × 1-digit products directly; `v3` also splits those into tens and units. The best prompt is fixed for training and inference and saved with the adapter in `inference.json`. With `v1`, frozen-model validation accuracy rises from about 43% (starter prompt) to about 92%.
-1. **Holdout (`split`).** 50 training questions per template (300) are held out for model selection and never trained on; training uses the other 1,500 (`train_fit.csv`). Validation alone is too coarse near 99% (one question = 0.33 points).
+1. **Optional holdout (`split`, notebook only).** 50 training questions per template (300) can be held out as a second selection set, since one validation question is 0.33 points. `run_all.py` skips it and trains on all 1,800 questions.
 2. **Rejection sampling (`sample`).** The base model answers each training question 16 times at T=0.8. Correct, untruncated completions that show their working (at least one `=` line per operator) are kept, the 2 shortest per question, and a per-question pass rate is recorded. Only the provided training labels are used.
 3. **SFT warm start (`sft`).** LoRA SFT on the model's own correct traces, with loss on completion tokens only (lr 1e-4, 2 epochs). It is used as the GRPO starting point only if it does not lower accuracy. Pass rates are then re-measured with the SFT model (`sample --adapter`), so GRPO trains where the SFT model is still uncertain.
 4. **GRPO (`grpo`, TRL 0.18.1).** G=16, T=1.0, β=0, ε=0.2/0.28 (DAPO clip-higher), token-level loss (`bnpo`), lr 2e-5 cosine, 8 questions × 16 completions per step, 300 steps. Training uses questions with pass rate ≤ 0.75, plus a random 15% of the rest, because groups where every completion gets the same reward have zero advantage. `--no_scale_rewards` turns off per-group std normalisation (Dr. GRPO) as a controlled variation.
@@ -25,13 +25,13 @@
 **Inference:** one greedy completion, at most 128 new tokens, `repetition_penalty=1.0`, fixed prompt, official `parse_answer`, FP32 weights. The model computes every answer. `predict` also reports how many completions hit the 128-token limit and accuracy per template.
 
 ## Reproduce
-On a Linux GPU machine (A100/H100):
+On a Linux GPU machine (A100/H100/B200):
 ```bash
 bash setup_env.sh && source .venv/bin/activate
-python run_all.py --quick      # ~10 min smoke test of every stage (runs/quick)
-python run_all.py              # full run (runs/full): rerun the same command to resume after an interruption
+python run_all.py                          # one GRPO strategy, runs/full
+python run_all.py --variants main,drgrpo   # two strategies at once (one per GPU, or sharing one)
 ```
-Results: `runs/full/submission.csv`, `runs/full/final_adapter/`, `runs/full/results/summary.json`, logs in `runs/full/logs/`.
+`run_all.py` first runs 2 GRPO steps to catch configuration errors, runs the starter-kit baselines in the background, compares prompts on validation, then samples, fine-tunes (SFT), re-measures pass rates with the SFT model (8 samples per question), runs GRPO on all of `train.csv`, scores the last third of checkpoints on validation and writes the submission. Rerunning the same command resumes. Results: `runs/full/submission.csv`, `final_adapter/`, `results/summary.json`; logs in `runs/full/logs/`. Variants: `main` (from SFT), `drgrpo` (no per-group std normalisation), `from_base` (GRPO from a fresh LoRA). The Colab notebook additionally scores a 300-question holdout from train (`mp2.py split`).
 
 Or stage by stage:
 ```bash

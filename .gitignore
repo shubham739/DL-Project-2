@@ -15,3 +15,5 @@ rs_sft/
 runs/
 .venv/
 logs/
+grpo_*/
+smoke_grpo/
