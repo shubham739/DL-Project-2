@@ -4,6 +4,7 @@
 | File | Purpose |
 |---|---|
 | `project2_grpo_submission1.ipynb` | Colab notebook: runs the full pipeline and produces `submission.csv` |
+| `run_all.py`, `setup_env.sh` | Same pipeline as the notebook for any Linux GPU machine over SSH: environment setup, then every stage with resume and logs |
 | `mp2.py` | Pipeline script (`split`, `sample`, `sft`, `grpo`, `predict`). `predict` is the exact inference script |
 | `reward.py`, `baseline.py`, `requirements.txt` | Starter kit, unchanged (official parser/reward, starter baseline, pinned versions) |
 | `train.csv`, `validation.csv`, `test.csv`, `sample_submission.csv` | Competition data (from the starter kit) |
@@ -24,6 +25,15 @@
 **Inference:** one greedy completion, at most 128 new tokens, `repetition_penalty=1.0`, fixed prompt, official `parse_answer`, FP32 weights. The model computes every answer. `predict` also reports how many completions hit the 128-token limit and accuracy per template.
 
 ## Reproduce
+On a Linux GPU machine (A100/H100):
+```bash
+bash setup_env.sh && source .venv/bin/activate
+python run_all.py --quick      # ~10 min smoke test of every stage (runs/quick)
+python run_all.py              # full run (runs/full): rerun the same command to resume after an interruption
+```
+Results: `runs/full/submission.csv`, `runs/full/final_adapter/`, `runs/full/results/summary.json`, logs in `runs/full/logs/`.
+
+Or stage by stage:
 ```bash
 pip install -r requirements.txt
 python mp2.py split   --data train.csv                    # holdout.csv (300) + train_fit.csv (1,500)
