@@ -287,6 +287,10 @@ def grpo(a):
     from transformers import set_seed
     from trl import GRPOConfig, GRPOTrainer
     set_seed(a.seed)
+    if a.vllm:   # colocated vLLM uses torch.distributed even on one GPU; a random port lets variants share a machine
+        for k, v in {'RANK': '0', 'LOCAL_RANK': '0', 'WORLD_SIZE': '1', 'MASTER_ADDR': 'localhost',
+                     'MASTER_PORT': str(random.Random().randint(20000, 40000))}.items():
+            os.environ.setdefault(k, v)
     model, tok, bf16 = load_base()
     if a.init_adapter:
         model = PeftModel.from_pretrained(model, str(a.init_adapter), is_trainable=True)
@@ -321,7 +325,10 @@ def grpo(a):
         num_iterations=1,
         bf16=bf16, fp16=on_cuda and not bf16,
         gradient_checkpointing=a.grad_ckpt,   # off on A100: otherwise generation runs without KV cache (slow)
-        use_vllm=False, logging_steps=5, save_strategy='steps', save_steps=a.save_steps,
+        # vLLM only replaces how completions are sampled (same sampling settings); the loss, the log-probabilities
+        # and the update are computed by the training model exactly as without it.
+        use_vllm=a.vllm, **({'vllm_mode': 'colocate', 'vllm_gpu_memory_utilization': a.vllm_mem} if a.vllm else {}),
+        logging_steps=5, save_strategy='steps', save_steps=a.save_steps,
         report_to='none', remove_unused_columns=False, use_cpu=not on_cuda)
     trainer = GRPOTrainer(model=model, args=cfg, processing_class=tok, reward_funcs=arithmetic_reward, train_dataset=ds)
     if on_cuda: torch.cuda.reset_peak_memory_stats()
@@ -336,7 +343,7 @@ def grpo(a):
     stats = {'stage': 'grpo', 'trainable_parameters': n, 'seconds': time.monotonic() - t0, 'steps': a.steps,
              'prompts': len(rows), 'G': a.G, 'prompts_per_step': a.prompts_per_step, 'micro_bsz': micro, 'grad_accum': accum,
              'lr': a.lr, 'beta': a.beta, 'temperature': a.temperature, 'seed': a.seed, 'prompt': prompt,
-             'scale_rewards': not a.no_scale_rewards,
+             'scale_rewards': not a.no_scale_rewards, 'vllm': a.vllm,
              'init_adapter': str(a.init_adapter) if a.init_adapter else None,
              'peak_allocated_gib': torch.cuda.max_memory_allocated() / 2**30 if on_cuda else None,
              'gpu': torch.cuda.get_device_name() if on_cuda else 'cpu'}
@@ -442,6 +449,8 @@ if __name__ == '__main__':
     s.add_argument('--eps_high', type=float, default=0.28); s.add_argument('--save_steps', type=int, default=50)
     s.add_argument('--grad_ckpt', action='store_true')
     s.add_argument('--no_scale_rewards', action='store_true', help='Dr. GRPO: do not divide advantages by the group std')
+    s.add_argument('--vllm', action='store_true', help='sample GRPO completions with colocated vLLM (much faster)')
+    s.add_argument('--vllm_mem', type=float, default=0.25, help='fraction of GPU memory reserved for vLLM')
 
     s = sub.add_parser('predict'); common(s, seed=False)
     s.add_argument('--data', type=Path, default=Path('validation.csv')); s.add_argument('--adapter', type=Path)

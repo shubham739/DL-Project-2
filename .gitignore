@@ -17,3 +17,4 @@ runs/
 logs/
 grpo_*/
 smoke_grpo/
+.venv-vllm/

@@ -35,6 +35,7 @@ P.add_argument('--sft_lr', type=float, default=1e-4); P.add_argument('--sft_epoc
 P.add_argument('--grpo_steps', type=int, default=300); P.add_argument('--grpo_lr', type=float, default=2e-5)
 P.add_argument('--grpo_G', type=int, default=16); P.add_argument('--grpo_T', type=float, default=1.0)
 P.add_argument('--grpo_beta', type=float, default=0.0); P.add_argument('--save_steps', type=int, default=50)
+P.add_argument('--vllm', action='store_true', help='GRPO samples with colocated vLLM (needs setup_env.sh --vllm)')
 P.add_argument('--eval_from', type=float, default=0.66, help='score checkpoints from this fraction of training on')
 a = P.parse_args()
 if a.quick:
@@ -49,6 +50,7 @@ for f in ('train.csv', 'validation.csv', 'test.csv'):
     if not Path(f).exists():
         shutil.copy(REPO / f, f)
 LIMIT = ['--limit', '60'] if a.quick else []
+VLLM = ['--vllm'] if a.vllm else []
 SAMPLE_LIMIT = ['--limit', '96'] if a.quick else []
 T0 = time.monotonic()
 
@@ -128,7 +130,7 @@ run('reward_selftest', 'reward.py')
 # 0. Fail fast: 2 GRPO steps exercise TRL, PEFT and the reward before any long stage runs.
 if not done('logs/.grpo_smoke_ok'):
     run('grpo_smoke', 'mp2.py', 'grpo', '--data', 'train.csv', '--output', 'smoke_grpo', '--steps', 2, '--G', 4,
-        '--prompts_per_step', 2, '--max_new_tokens', 32, '--save_steps', 1000, '--micro_bsz', 8)
+        '--prompts_per_step', 2, '--max_new_tokens', 32, '--save_steps', 1000, '--micro_bsz', 8, *VLLM)
     shutil.rmtree('smoke_grpo', ignore_errors=True); Path('logs/.grpo_smoke_ok').touch()
 
 # Starter-kit baselines (frozen model + 150-step GRPO), independent of everything else: run in the background,
@@ -180,10 +182,11 @@ for i, v in enumerate(variants):
     gpu = i % N_GPU
     sharing = sum(j % N_GPU == gpu for j in range(len(variants))) + (starter.is_alive() and gpu == N_GPU - 1)
     micro = ['--micro_bsz', 16] if sharing > 1 and GPU_GIB < 120 else []   # same update, less memory
+    vllm = [*VLLM, '--vllm_mem', round(0.5 / sharing, 2)] if a.vllm else []  # vLLM copies share half the GPU
     procs.append(start(f'grpo_{v}', 'mp2.py', 'grpo', '--data', 'train.csv', '--output', out, '--prompt', PROMPT,
                        '--pass_rates', 'rs_sft/pass_rates.csv' if init else 'rs/pass_rates.csv',
                        '--steps', a.grpo_steps, '--lr', a.grpo_lr, '--G', a.grpo_G, '--temperature', a.grpo_T,
-                       '--beta', a.grpo_beta, '--save_steps', a.save_steps, '--seed', a.seed, '--resume', *micro,
+                       '--beta', a.grpo_beta, '--save_steps', a.save_steps, '--seed', a.seed, '--resume', *micro, *vllm,
                        *(['--init_adapter', init] if init else []), *VARIANTS[v]['extra'],
                        gpu=gpu if N_GPU > 1 or len(variants) > 1 else None, echo=len(variants) == 1))
 if procs:

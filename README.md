@@ -31,6 +31,7 @@ bash setup_env.sh && source .venv/bin/activate
 python run_all.py                          # one GRPO strategy, runs/full
 python run_all.py --variants main,drgrpo   # two strategies at once (one per GPU, or sharing one)
 ```
+Faster GRPO sampling with vLLM (optional; it changes only how completions are sampled): `bash setup_env.sh --vllm && source .venv-vllm/bin/activate && python run_all.py --vllm`. The setup script picks CUDA 12.8 builds on Blackwell GPUs (B200).
 `run_all.py` first runs 2 GRPO steps to catch configuration errors, runs the starter-kit baselines in the background, compares prompts on validation, then samples, fine-tunes (SFT), re-measures pass rates with the SFT model (8 samples per question), runs GRPO on all of `train.csv`, scores the last third of checkpoints on validation and writes the submission. Rerunning the same command resumes. Results: `runs/full/submission.csv`, `final_adapter/`, `results/summary.json`; logs in `runs/full/logs/`. Variants: `main` (from SFT), `drgrpo` (no per-group std normalisation), `from_base` (GRPO from a fresh LoRA). The Colab notebook additionally scores a 300-question holdout from train (`mp2.py split`).
 
 Or stage by stage:
