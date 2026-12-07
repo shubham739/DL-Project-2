@@ -18,7 +18,10 @@ uv venv --python 3.11 "$VENV"
 PIP=(uv pip install --python "$VENV/bin/python")
 "${PIP[@]}" "torch==$TORCH" --index-url "https://download.pytorch.org/whl/$CU"
 [[ $VLLM == 1 ]] && "${PIP[@]}" "vllm==$VLLM_VER" "torch==$TORCH" --extra-index-url "https://download.pytorch.org/whl/$CU" --index-strategy unsafe-best-match
-"${PIP[@]}" -r requirements.txt pandas matplotlib
+"${PIP[@]}" -r requirements.txt pandas matplotlib setuptools   # setuptools: vLLM/triton compile step
+# vLLM pulls in the optional `kernels` package, whose current release needs a newer huggingface_hub than
+# transformers 4.52.4 allows; transformers then fails on import. It is not needed, so remove it.
+[[ $VLLM == 1 ]] && uv pip uninstall --python "$VENV/bin/python" kernels || true
 
 "$VENV/bin/python" - <<'EOF'
 import torch, transformers, trl, peft

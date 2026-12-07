@@ -173,6 +173,8 @@ if SFT_OK and any(VARIANTS[v]['init'] == 'sft' for v in variants) and not done('
 
 # 4. GRPO variants, all at once: one per GPU, or sharing a GPU (each process is mostly waiting on generation,
 #    so two on one GPU finish well before two in a row would).
+if a.vllm and starter.is_alive():   # vLLM cannot share the GPU (see below)
+    log('waiting for the starter baselines before vLLM GRPO...'); starter.join()
 procs = []
 for i, v in enumerate(variants):
     out = Path(f'grpo_{v}')
@@ -181,17 +183,21 @@ for i, v in enumerate(variants):
     init = 'sft/adapter' if VARIANTS[v]['init'] == 'sft' and SFT_OK else None
     gpu = i % N_GPU
     sharing = sum(j % N_GPU == gpu for j in range(len(variants))) + (starter.is_alive() and gpu == N_GPU - 1)
+    if a.vllm:   # vLLM budgets memory as a share of the whole GPU, including other processes: run alone
+        sharing = 1
     micro = ['--micro_bsz', 16] if sharing > 1 and GPU_GIB < 120 else []   # same update, less memory
-    vllm = [*VLLM, '--vllm_mem', round(0.5 / sharing, 2)] if a.vllm else []  # vLLM copies share half the GPU
+    vllm = [*VLLM, '--vllm_mem', 0.3] if a.vllm else []
     procs.append(start(f'grpo_{v}', 'mp2.py', 'grpo', '--data', 'train.csv', '--output', out, '--prompt', PROMPT,
                        '--pass_rates', 'rs_sft/pass_rates.csv' if init else 'rs/pass_rates.csv',
                        '--steps', a.grpo_steps, '--lr', a.grpo_lr, '--G', a.grpo_G, '--temperature', a.grpo_T,
                        '--beta', a.grpo_beta, '--save_steps', a.save_steps, '--seed', a.seed, '--resume', *micro, *vllm,
                        *(['--init_adapter', init] if init else []), *VARIANTS[v]['extra'],
                        gpu=gpu if N_GPU > 1 or len(variants) > 1 else None, echo=len(variants) == 1))
-if procs:
+    if a.vllm:
+        wait(procs[-1])   # one at a time (each is a few minutes with vLLM)
+if procs and not a.vllm:
     log(f'GRPO running: {[p.name for p in procs]} (progress: tail -f {W}/logs/grpo_*.log)')
-for p in procs:
+for p in procs if not a.vllm else []:
     wait(p)
 
 # 5. Score late checkpoints + final adapter of every variant on validation; pick the best
